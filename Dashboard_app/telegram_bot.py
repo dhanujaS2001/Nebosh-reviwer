@@ -7,10 +7,15 @@ Everything happens inside tick():
 
 Locally, `python manage.py run_telegram_bot` calls tick() every few seconds.
 On the server, cron-job.org calls /telegram/tick/<secret>/ every minute.
+
+Network failures (proxy 503, DNS, timeouts) never propagate as 500s: they are
+converted to TelegramNetworkError, logged WITHOUT the URL (which contains the
+bot token), and the tick simply ends early and retries on the next call.
 """
 import json
 import logging
 import re
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -32,9 +37,39 @@ class TelegramError(RuntimeError):
     pass
 
 
+class TelegramNetworkError(TelegramError):
+    """Could not reach Telegram (proxy/DNS/connect failure). Nothing was sent,
+    so it is safe to retry on a later tick."""
+
+
+class TelegramTimeout(TelegramNetworkError):
+    """Request was sent but no answer arrived in time. Telegram MAY have
+    processed it, so don't blindly count it as 'not sent'."""
+
+
 def _call(method, data=None, files=None, timeout=30):
     url = API.format(token=settings.TELEGRAM_BOT_TOKEN, method=method)
-    resp = requests.post(url, data=data, files=files, timeout=timeout)
+    # Connection-level failures (incl. proxy 503) happen before anything is sent,
+    # so retrying is safe. Uploads are not retried here (file handle is consumed).
+    attempts = 1 if files else 3
+    resp = None
+    for i in range(attempts):
+        try:
+            resp = requests.post(url, data=data, files=files, timeout=timeout)
+            break
+        except requests.exceptions.ReadTimeout:
+            log.warning("Telegram %s timed out waiting for a reply", method)
+            raise TelegramTimeout(f"{method}: timed out") from None
+        except requests.exceptions.ConnectionError as e:
+            if i < attempts - 1:
+                time.sleep(1 + i)
+                continue
+            # type name only: str(e) contains the URL and therefore the bot token
+            log.warning("Telegram %s unreachable: %s", method, type(e).__name__)
+            raise TelegramNetworkError(f"{method}: network error") from None
+        except requests.exceptions.RequestException as e:
+            log.warning("Telegram %s failed: %s", method, type(e).__name__)
+            raise TelegramNetworkError(f"{method}: {type(e).__name__}") from None
     try:
         payload = resp.json()
     except ValueError:
@@ -60,7 +95,7 @@ def _strip_buttons(message_id):
             "reply_markup": json.dumps({"inline_keyboard": []}),
         })
     except TelegramError:
-        pass   # already removed or message deleted
+        pass   # already removed, message deleted, or network down
 
 
 def _delete(message_id):
@@ -150,7 +185,7 @@ def handle_callback(cq):
         try:
             _call("answerCallbackQuery", {"callback_query_id": cq["id"], "text": text})
         except TelegramError:
-            pass   # query too old (button tapped while no tick was running)
+            pass   # query too old, or network down
 
     chat_id = str((cq.get("message") or {}).get("chat", {}).get("id", ""))
     if chat_id != str(settings.TELEGRAM_CHAT_ID):
@@ -177,10 +212,8 @@ def handle_callback(cq):
     answer("Confirmed ✅")
     _delete(batch.reminder_message_id)
     when = timezone.localtime(batch.confirmed_at).strftime("%d %b %Y, %I:%M %p")
-    _call("sendMessage", {
-        "chat_id": settings.TELEGRAM_CHAT_ID,
-        "text": f"✅ Batch {batch.batch_id} confirmed by {name} at {when}. Reminders stopped.",
-    })
+    # _send never raises, so a network blip here can't undo the confirmation
+    _send(f"✅ Batch {batch.batch_id} confirmed by {name} at {when}. Reminders stopped.")
 
 
 # ---------- Receiving the reviewer's results ZIP ----------
@@ -237,6 +270,16 @@ def handle_document(msg):
         print(f"Downloaded results ZIP for batch {batch.batch_id} from Telegram: {zip_path}")
         s = ingest_results_zip(batch, zip_path, "telegram", name,
                                uploaded_by=_sender_label(msg))
+    except TelegramNetworkError:
+        if zip_path:
+            zip_path.unlink(missing_ok=True)
+        return _send("Couldn't reach Telegram to download that ZIP. Please send it again.", mid)
+    except requests.exceptions.RequestException as e:
+        # never log/echo str(e): it contains the download URL (with the bot token)
+        log.warning("Download failed for batch %s: %s", batch.batch_id, type(e).__name__)
+        if zip_path:
+            zip_path.unlink(missing_ok=True)
+        return _send("Couldn't download that ZIP. Please send it again.", mid)
     except Exception as e:
         log.exception("Failed to process results ZIP for batch %s", batch.batch_id)
         if zip_path:
@@ -273,7 +316,9 @@ def handle_update(update):
 
 def poll_updates():
     """Fetch new button clicks and uploaded ZIPs. The last processed update id is
-    stored in the DB, so nothing is handled twice, even across restarts."""
+    stored in the DB, so nothing is handled twice, even across restarts.
+
+    Returns False if Telegram is unreachable (tick() should stop), else True."""
     from .models import BotState
 
     state, _ = BotState.objects.get_or_create(key="telegram_offset", defaults={"value": "0"})
@@ -284,18 +329,23 @@ def poll_updates():
     if offset:
         params["offset"] = offset
     try:
-        updates = _call("getUpdates", params, timeout=20)
+        updates = _call("getUpdates", params, timeout=10)
+    except TelegramNetworkError:
+        return False                          # proxy down: skip this tick
     except TelegramError as e:
         if "webhook" in str(e).lower():       # getUpdates is blocked while a webhook is set
             try:
                 _call("deleteWebhook")
             except TelegramError:
                 pass
-        return
+        return True
 
     for u in updates:
         try:
             handle_update(u)
+        except TelegramNetworkError:
+            log.warning("Network error on update %s; will retry next tick", u.get("update_id"))
+            break                             # don't advance the offset past it
         except Exception:
             log.exception("Error handling Telegram update %s", u.get("update_id"))
         offset = max(offset, u["update_id"] + 1)
@@ -303,6 +353,7 @@ def poll_updates():
     if updates:
         state.value = str(offset)
         state.save(update_fields=["value"])
+    return True
 
 
 # ---------- The one function everything calls ----------
@@ -311,18 +362,28 @@ def tick():
     from .models import Batch
 
     # 1) Confirm clicks and results ZIPs first, so a just-confirmed batch gets no more reminders
-    poll_updates()
+    if poll_updates() is False:
+        return                                # Telegram unreachable, try again next tick
 
-    # 2) new batches
+    # 2) new batches (one per tick, so a tick stays short)
     for b in Batch.objects.filter(initial_sent_at__isnull=True,
-                                  send_attempts__lt=MAX_SEND_ATTEMPTS):
+                                  send_attempts__lt=MAX_SEND_ATTEMPTS)[:1]:
         claimed = Batch.objects.filter(
             pk=b.pk, initial_sent_at__isnull=True, send_attempts=b.send_attempts
         ).update(send_attempts=b.send_attempts + 1)
         if not claimed:
-            continue                      # another call is already sending it
+            continue                          # another call is already sending it
         try:
             send_batch(b)
+        except TelegramNetworkError as e:
+            if isinstance(e, TelegramTimeout):
+                # Telegram may have received it; keep the attempt counted
+                Batch.objects.filter(pk=b.pk).update(last_error=str(e)[:500])
+            else:
+                # couldn't connect: not the batch's fault, refund the attempt
+                Batch.objects.filter(pk=b.pk).update(
+                    send_attempts=b.send_attempts, last_error=str(e)[:500])
+            return
         except Exception as e:
             b.last_error = str(e)[:500]
             b.save(update_fields=["last_error"])
@@ -342,5 +403,9 @@ def tick():
             continue
         try:
             send_reminder(b)
+        except TelegramNetworkError:
+            # undo the claim so the reminder is retried on the next tick
+            Batch.objects.filter(pk=b.pk).update(last_reminder_at=prev)
+            return
         except Exception:
             log.exception("Reminder failed for batch %s", b.batch_id)

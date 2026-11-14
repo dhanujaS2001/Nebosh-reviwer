@@ -1,5 +1,6 @@
 import hmac
 import json
+import logging
 import shutil
 import tempfile
 import uuid
@@ -21,6 +22,8 @@ from . import telegram_bot as tg
 from .models import Batch, Document
 from .services import create_documents, ingest_results_zip, scan_zip
 from .notifications import email_results_received
+
+log = logging.getLogger(__name__)
 
 MAX_ZIP_SIZE = 50 * 1024 ** 2   # 50 MB
 NAME_PREFIXES = {"ADI", "AMR", "ARO", "SHA", "SAB"}
@@ -168,6 +171,7 @@ def upload_results(request):
         return JsonResponse({"error": "No reports matched any document in this batch.",
                              "unmatched": summary["unmatched"]}, status=400)
 
+    # tg.notify never raises, even if Telegram is unreachable
     tg.notify(f"📦 Results uploaded on the website for batch {batch.batch_id}: "
               f"{summary['matched']} reports matched.")
     email_results_received(batch, summary, "website", upload.name, uploaded_by)
@@ -321,11 +325,18 @@ def download_reports_zip(request):
 
 def telegram_tick(request, secret):
     """Server: cron-job.org calls this every minute.
-    Works locally too (open the URL, or call it from a script)."""
+    Works locally too (open the URL, or call it from a script).
+
+    Always answers 200 for a valid secret, even when Telegram is unreachable,
+    so cron-job.org doesn't mark the job as failing. Errors go to the log."""
     expected = settings.TELEGRAM_TICK_SECRET
-    if not expected or not hmac.compare_digest(secret, expected):
+    if not expected or not hmac.compare_digest(secret.encode(), expected.encode()):
         return HttpResponse(status=404)
-    tg.tick()
+    try:
+        tg.tick()
+    except Exception:
+        log.exception("telegram tick failed")
+        return HttpResponse("error logged")
     return HttpResponse("ok")
 
 
