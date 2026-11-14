@@ -139,7 +139,7 @@ EMAIL_PORT = 587
 EMAIL_USE_TLS = True
 # EMAIL_HOST_USER = "dhanujashaji074@gmail.com"
 # EMAIL_HOST_PASSWORD = "ocmhvdbqlyqqkjkj"   # NOT your regular Gmail password
-RESULTS_NOTIFY_EMAILS  = ["dhanujashaji4554@gmail.com"]
+RESULTS_NOTIFY_EMAILS  = ["muhsinsulaiman689@gmail.com"]
 
 
 DEBUG = os.environ.get("DJANGO_DEBUG") == "1"
