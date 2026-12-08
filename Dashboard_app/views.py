@@ -26,7 +26,7 @@ from .notifications import email_results_received
 log = logging.getLogger(__name__)
 
 MAX_ZIP_SIZE = 50 * 1024 ** 2   # 50 MB
-NAME_PREFIXES = {"ADI", "AMR", "ARO", "SHA", "SAB"}
+NAME_PREFIXES = {"ADI", "AMA", "ARO", "SHA", "SAB"}
 
 
 def api_login_required(view):
